@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Veiligheid: de pagina praat alleen met zichzelf, Anthropic en Google; geen enkele andere server kan data ontvangen. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob: data:; connect-src 'self' https://api.anthropic.com https://generativelanguage.googleapis.com; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Kassabonnen naar Excel</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M7 3h18v26l-3-2-3 2-3-2-3 2-3-2-3 2z' fill='%230E6A50'/%3E%3Cpath d='M11 10h10M11 15h10M11 20h6' stroke='%23fff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css?v=mxbzunnp">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M7 3h18v26l-3-2-3 2-3-2-3 2-3-2-3 2z"/><path class="ln" d="M11 10h10M11 15h10M11 20h6"/></svg>
+    <span>Kassabonnen naar Excel</span>
+  </div>
+  <p class="privacy"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2 4 4.5v5c0 3.8 2.6 6.9 6 8 3.4-1.1 6-4.2 6-8v-5z"/></svg>Niets wordt opgeslagen. Sluit je dit tabblad, dan is alles weg.</p>
+</header>
+
+<section class="setup" aria-label="Instellingen">
+  <fieldset class="methods">
+    <legend>Lezen met</legend>
+    <label class="method"><input type="radio" name="engine" value="claude" checked>
+      <span class="m-title">Claude</span><span class="m-sub">Nauwkeurigst, paar cent per bon</span></label>
+    <label class="method"><input type="radio" name="engine" value="gemini">
+      <span class="m-title">Gemini</span><span class="m-sub">Gratis key, trager</span></label>
+    <label class="method"><input type="radio" name="engine" value="local">
+      <span class="m-title">Op dit apparaat</span><span class="m-sub">Geen key, minder nauwkeurig</span></label>
+  </fieldset>
+
+  <div class="creds">
+    <div class="fields">
+      <div class="field grow" id="keyrow">
+        <label for="key" id="keylabel">API-key</label>
+        <input id="key" type="password" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="field" id="gemrow">
+        <label for="gemmodel">Model</label>
+        <input id="gemmodel" value="gemini-flash-latest" spellcheck="false">
+      </div>
+    </div>
+    <p class="hint" data-for="claude">Je foto's gaan alleen naar Anthropic om gelezen te worden.</p>
+    <p class="hint" data-for="gemini">Gratis key op aistudio.google.com. In de gratis versie mag Google ingestuurde foto's gebruiken om hun diensten te verbeteren.</p>
+    <p class="hint" data-for="local">Tekstherkenning in je browser. Je foto's verlaten deze computer niet. Controleer elke bon.</p>
+  </div>
+
+  <button id="run" class="btn primary run">Bonnen lezen</button>
+</section>
+
+<main id="main">
+  <div id="empty" class="empty">
+    <div class="drop-target">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><path d="M18 8h28v48l-4.7-3-4.6 3-4.7-3-4.7 3-4.6-3-4.7 3z"/><path class="ln" d="M25 22h14M25 30h14M25 38h8"/></svg>
+      <h2>Sleep je kassabonnen hierheen</h2>
+      <p>Losse foto's of een hele map.</p>
+      <div class="actions">
+        <label class="btn primary">Map kiezen<input id="folder" type="file" webkitdirectory multiple hidden></label>
+        <label class="btn">Foto's kiezen<input id="files" type="file" accept="image/*" multiple hidden></label>
+      </div>
+    </div>
+  </div>
+
+  <div id="work" class="work" hidden>
+    <aside class="list-pane">
+      <div class="filters" role="tablist" aria-label="Filter">
+        <button role="tab" data-filter="all" aria-selected="true">Alle <span id="n-all"></span></button>
+        <button role="tab" data-filter="check" aria-selected="false">Controleren <span id="n-check"></span></button>
+        <button role="tab" data-filter="err" aria-selected="false">Fouten <span id="n-err"></span></button>
+      </div>
+      <ol id="list" class="list" tabindex="0" aria-label="Bonnen, gebruik pijltjestoetsen"></ol>
+    </aside>
+    <section id="detail" class="detail"></section>
+  </div>
+</main>
+
+<footer class="bar" id="bar" hidden>
+  <div class="progress"><div class="track"><div id="prog" class="fill"></div></div><span id="summary"></span></div>
+  <div class="sum" id="sum"></div>
+  <div class="bar-actions">
+    <label class="btn ghost">Foto's toevoegen<input id="more" type="file" accept="image/*" multiple hidden></label>
+    <button id="wipe" class="btn ghost">Alles wissen</button>
+    <button id="dl" class="btn primary">Download zip</button>
+  </div>
+</footer>
+
+<div id="dropveil" class="dropveil" hidden><p>Laat los om toe te voegen</p></div>
+<script src="app.js?v=mxbzunnp"></script>
+</body>
+</html>

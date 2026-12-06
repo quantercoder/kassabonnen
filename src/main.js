@@ -1,0 +1,474 @@
+// Kassabon-tool: alles draait in de browser. Niets wordt opgeslagen:
+// geen localStorage, geen cookies, geen eigen server. Foto's gaan alleen
+// naar api.anthropic.com om gelezen te worden (afgedwongen met de CSP in index.html).
+import Anthropic from "@anthropic-ai/sdk";
+import ExcelJS from "exceljs";
+import JSZip from "jszip";
+
+const $ = (s) => document.querySelector(s);
+let rows = []; // { file, url, status, datum, winkel, totaal, valuta, opmerking }
+
+const SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["datum", "winkel", "totaal", "valuta", "opmerking"],
+  properties: {
+    datum: { type: "string", description: "Aankoopdatum als JJJJMMDD, of lege string als onleesbaar" },
+    winkel: { type: "string", description: "Korte winkelnaam, bv. 'Albert Heijn', 'H&M', 'Action'" },
+    totaal: { type: ["number", "null"], description: "Totaal betaald bedrag; negatief bij retour; null als onbekend" },
+    valuta: { type: "string", description: "ISO-valutacode, bv. EUR, PLN" },
+    opmerking: { type: "string", description: "Korte Nederlandse opmerking bij bijzonderheden, anders leeg" },
+  },
+};
+
+const PROMPT = `Dit is een foto van een kassabon (of pinbon/pakbon). Lees de aankoopdatum, de winkel en het totaalbedrag.
+- datum: JJJJMMDD. Geen datum leesbaar: lege string.
+- winkel: korte, herkenbare naam zonder vestiging of rechtsvorm (dus "Albert Heijn", niet "Albert Heijn 1234 B.V.").
+- totaal: het uiteindelijk betaalde totaal. Retour/geld terug: negatief. Onleesbaar: null.
+- opmerking: alleen bij iets bijzonders, kort: "alleen pinbon", "retour", "betaling geweigerd", "pakbon, geen factuur", "datum deels onleesbaar", "buitenlandse valuta", enz.`;
+
+// Verkleint de foto (scheelt kosten en tijd) en geeft base64-JPEG terug.
+async function toJpegB64(file, max = 1600) {
+  const bmp = await createImageBitmap(file);
+  const s = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * s);
+  c.height = Math.round(bmp.height * s);
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close();
+  return c.toDataURL("image/jpeg", 0.85).split(",")[1];
+}
+
+// ---------- engine 1: Claude API ----------
+async function readClaude(client, file) {
+  const data = await toJpegB64(file);
+  const res = await client.beta.messages.create({
+    model: "claude-opus-5-5",
+    max_tokens: 4000,
+    output_config: { effort: "medium", format: { type: "json_schema", schema: SCHEMA } },
+    betas: ["server-side-fallback-2026-07-01"],
+    fallbacks: "default",
+    messages: [{
+      role: "user",
+      content: [
+        { type: "image", source: { type: "base64", media_type: "image/jpeg", data } },
+        { type: "text", text: PROMPT },
+      ],
+    }],
+  });
+  if (res.stop_reason === "refusal") throw new Error("geweigerd door model");
+  if (res.stop_reason === "max_tokens") throw new Error("antwoord afgekapt");
+  const text = res.content.find((b) => b.type === "text")?.text;
+  if (!text) throw new Error("leeg antwoord");
+  return JSON.parse(text);
+}
+
+// ---------- engine 2: Google Gemini (gratis tier) ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function readGemini(key, model, file) {
+  const data = await toJpegB64(file);
+  const body = JSON.stringify({
+    contents: [{ parts: [
+      { inline_data: { mime_type: "image/jpeg", data } },
+      { text: PROMPT + "\nAntwoord alleen met JSON volgens dit schema:\n" + JSON.stringify(SCHEMA) },
+    ] }],
+    generationConfig: { responseMimeType: "application/json" },
+  });
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key }, body,
+    });
+    if ((res.status === 429 || res.status >= 500) && attempt < 5) { await sleep(10000 * (attempt + 1)); continue; } // gratis tier: weinig verzoeken per minuut
+    const json = await res.json();
+    if (!res.ok) throw new Error(res.status === 400 || res.status === 403 ? "ongeldige key of model" : json.error?.message || res.status);
+    const text = json.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("");
+    if (!text) throw new Error("leeg antwoord");
+    const r = JSON.parse(text);
+    return { datum: r.datum || "", winkel: r.winkel || "", totaal: typeof r.totaal === "number" ? r.totaal : null, valuta: r.valuta || "EUR", opmerking: r.opmerking || "" };
+  }
+}
+
+// ---------- engine 3: lokaal (Tesseract OCR in de browser) ----------
+let tess; // één worker, hergebruikt
+async function getTess() {
+  if (!tess) {
+    const { createWorker } = await import("tesseract.js");
+    const abs = (p) => new URL(p, location.href).href;
+    tess = await createWorker("nld", 1, {
+      workerPath: abs("tess/worker.min.js"), corePath: abs("tess/"), langPath: abs("tess/"),
+      workerBlobURL: false, cacheMethod: "none", // niets in browseropslag
+    });
+  }
+  return tess;
+}
+
+// Grijs + contrast oprekken + vergroten: helpt OCR flink bij vale bonnen.
+async function enhance(file, max = 2200) {
+  const bmp = await createImageBitmap(file);
+  const s = Math.min(2, max / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * s);
+  c.height = Math.round(bmp.height * s);
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close();
+  const img = g.getImageData(0, 0, c.width, c.height), p = img.data;
+  const hist = new Uint32Array(256), gray = new Uint8Array(p.length / 4);
+  for (let i = 0; i < gray.length; i++) hist[(gray[i] = (p[i * 4] * 299 + p[i * 4 + 1] * 587 + p[i * 4 + 2] * 114) / 1000 | 0)]++;
+  const pct = (q) => { let n = 0, t = gray.length * q; for (let v = 0; v < 256; v++) if ((n += hist[v]) >= t) return v; return 255; };
+  // papier = lichtste 90%-grens, inkt = donkerste 0,2%; werkt ook als er weinig tekst op de foto staat
+  const hi = pct(0.9), lo = Math.min(pct(0.002), hi - 10);
+  for (let i = 0; i < gray.length; i++) {
+    const v = Math.max(0, Math.min(255, ((gray[i] - lo) * 255) / (hi - lo)));
+    p[i * 4] = p[i * 4 + 1] = p[i * 4 + 2] = v;
+  }
+  g.putImageData(img, 0, 0);
+  return c;
+}
+
+const STORES = ["Albert Heijn", "Jumbo", "Lidl", "Aldi", "Vomar", "Dirk", "Plus", "Coop", "Spar", "Hoogvliet", "DekaMarkt", "Poiesz",
+  "Action", "Kruidvat", "HEMA", "Etos", "Trekpleister", "H&M", "Primark", "Zeeman", "Wibra", "Blokker", "Xenos", "Karwei", "Gamma",
+  "Praxis", "Hornbach", "IKEA", "Rituals", "Douglas", "MediaMarkt", "Coolblue", "Intertoys", "Bruna", "McDonalds", "Burger King",
+  "KFC", "Starbucks", "Subway", "Holland & Barrett", "Big Bazar", "Flying Tiger", "Normal", "Rossmann", "dm"];
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "\\s*").replace(/&/, "\\s*&\\s*");
+const STORE_RE = STORES.map((s) => [s, new RegExp(`(^|[^a-z])${esc(s).replace("McDonalds", "mc\\s*donald'?s")}([^a-z]|$)`, "i")]);
+
+export function parseReceiptText(text) {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  // winkel: bekende keten, anders de eerste regel met echte letters
+  let winkel = STORE_RE.find(([, re]) => re.test(text))?.[0];
+  if (!winkel && /\bAH\b/.test(text)) winkel = "Albert Heijn";
+  if (!winkel) winkel = (lines.find((l) => /[a-z]{3,}/i.test(l)) || "").replace(/[^\p{L}\p{N}&' -]/gu, "").trim().slice(0, 30);
+  // datum: eerste geldige d-m-j of j-m-d
+  let datum = "";
+  for (const m of text.matchAll(/(\d{4})[-./](\d{1,2})[-./](\d{1,2})|(\d{1,2})[-./](\d{1,2})[-./](\d{2,4})/g)) {
+    const [y, mo, d] = m[1] ? [+m[1], +m[2], +m[3]] : [+m[6] < 100 ? 2000 + +m[6] : +m[6], +m[5], +m[4]];
+    if (y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) { datum = `${y}${String(mo).padStart(2, "0")}${String(d).padStart(2, "0")}`; break; }
+  }
+  // totaal: regel met een totaal-woord, anders het grootste bedrag
+  const amount = (l) => { const m = l.match(/(-?)\s*(\d{1,5})[.,](\d{2})(?!\d)/g); if (!m) return null; const v = m.at(-1).replace(/\s/g, "").replace(",", "."); return Number(v); };
+  let totaal = null;
+  for (const kw of [/te\s*betalen|totaal|total|summe/i, /betaald|pin|bedrag|contant/i]) {
+    const l = lines.find((x) => kw.test(x) && amount(x) !== null);
+    if (l) { totaal = amount(l); break; }
+  }
+  if (totaal === null) {
+    const all = lines.map(amount).filter((v) => v !== null);
+    if (all.length) totaal = Math.max(...all);
+  }
+  const mist = [!datum && "datum", totaal === null && "bedrag"].filter(Boolean);
+  return { datum, winkel, totaal, valuta: /PLN|zł/i.test(text) ? "PLN" : "EUR", opmerking: "lokaal gelezen, controleer" + (mist.length ? `; ${mist.join(" en ")} niet gevonden` : "") };
+}
+
+async function readLocal(file) {
+  const { data } = await (await getTess()).recognize(await enhance(file));
+  return parseReceiptText(data.text);
+}
+
+// ---------- bestandsnamen ----------
+const clean = (s) => s.replace(/[<>:"/\\|?*\x00-\x1f]/g, "").replace(/\s+/g, " ").trim().replace(/[. ]+$/, "");
+const ext = (name) => (name.match(/\.[^.]+$/)?.[0] || ".jpg").toLowerCase();
+
+export function newNames(list) {
+  const used = new Set();
+  return list.map((r) => {
+    const base = `${/^\d{8}$/.test(r.datum) ? r.datum : "datum onbekend"} ${clean(r.winkel) || "onbekend"}`;
+    const e = ext(r.file.name);
+    let name = base + e, n = 1;
+    while (used.has(name.toLowerCase())) name = `${base} (${++n})${e}`;
+    used.add(name.toLowerCase());
+    return name;
+  });
+}
+
+// ---------- UI ----------
+let sel = null, filter = "all", nextId = 1;
+const isBusy = (r) => r.status === "wacht" || r.status.startsWith("bezig");
+const isErr = (r) => r.status.startsWith("fout");
+const missing = (r) => ["datum", "winkel", "totaal"].filter((k) => (k === "datum" ? !/^\d{8}$/.test(r.datum) : k === "totaal" ? r.totaal === null : !r.winkel));
+const needsCheck = (r) => r.status === "klaar" && !r.ok && (r.local || missing(r).length > 0);
+const state = (r) => (isErr(r) ? "err" : r.status.startsWith("bezig") ? "busy" : r.status === "wacht" ? "wait" : needsCheck(r) ? "check" : "ok");
+const LABEL = { err: "Fout", busy: "Bezig", wait: "Nog lezen", check: "Controleren", ok: "Klaar" };
+const fmtDate = (d) => (/^\d{8}$/.test(d) ? `${d.slice(6)}-${d.slice(4, 6)}-${d.slice(0, 4)}` : "");
+const money = (v, cur) => { try { return new Intl.NumberFormat("nl-NL", { style: "currency", currency: cur || "EUR" }).format(v); } catch { return `${cur} ${v.toFixed(2)}`; } };
+const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+const visible = () => rows.filter((r) => filter === "all" || (filter === "check" ? needsCheck(r) : isErr(r)));
+
+function addFiles(files) {
+  const imgs = [...files].filter((f) => f.type.startsWith("image/"));
+  imgs.sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name, "nl", { numeric: true }));
+  for (const f of imgs) rows.push({ id: nextId++, file: f, url: URL.createObjectURL(f), status: "wacht", datum: "", winkel: "", totaal: null, valuta: "EUR", opmerking: "" });
+  if (!sel && rows.length) sel = rows[0];
+  render();
+}
+
+// Mappen slepen: bestanden uit submappen ophalen.
+async function filesFromDrop(dt) {
+  const out = [];
+  const walk = async (entry) => {
+    if (entry.isFile) out.push(await new Promise((res, rej) => entry.file(res, rej)));
+    else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (let batch; (batch = await new Promise((res, rej) => reader.readEntries(res, rej))).length; ) for (const e of batch) await walk(e);
+    }
+  };
+  const entries = [...dt.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length) return [...dt.files];
+  for (const e of entries) await walk(e);
+  return out;
+}
+
+function render() {
+  const has = rows.length > 0;
+  $("#empty").hidden = has;
+  $("#work").hidden = !has;
+  $("#bar").hidden = !has;
+  if (sel && !rows.includes(sel)) sel = null;
+  renderList();
+  renderDetail();
+  renderBar();
+}
+
+function renderList() {
+  const names = newNames(rows);
+  const nameOf = new Map(rows.map((r, i) => [r, names[i]]));
+  $("#n-all").textContent = rows.length;
+  $("#n-check").textContent = rows.filter(needsCheck).length;
+  $("#n-err").textContent = rows.filter(isErr).length;
+  for (const b of document.querySelectorAll(".filters button")) b.setAttribute("aria-selected", b.dataset.filter === filter);
+  const items = visible().map((r) => {
+    const li = el("li", "item");
+    li.setAttribute("aria-selected", r === sel);
+    li.onclick = () => select(r);
+    const img = el("img"); img.src = r.url; img.alt = ""; img.loading = "lazy";
+    const mid = el("div");
+    mid.append(el("div", "name", nameOf.get(r)), el("div", "meta", r.status === "klaar" ? [fmtDate(r.datum), r.winkel].filter(Boolean).join(", ") || r.file.name : r.file.name));
+    const right = el("div");
+    const st = state(r);
+    if (r.totaal !== null) right.append(el("div", "amt", money(r.totaal, r.valuta)));
+    if (st !== "ok") right.append(el("span", "pill " + st, LABEL[st]));
+    li.append(img, mid, right);
+    return li;
+  });
+  if (!items.length) items.push(el("li", "empty-list", filter === "check" ? "Niets meer te controleren." : "Geen fouten."));
+  $("#list").replaceChildren(...items);
+}
+
+let shown = null, shownStatus = null; // welke bon (en status) staat in het detailvenster
+function renderDetail(force) {
+  const d = $("#detail");
+  if (!sel) { shown = null; d.replaceChildren(el("div", "placeholder", "Kies een bon in de lijst.")); return; }
+  if (!force && shown === sel && (shownStatus === sel.status || d.contains(document.activeElement))) { updateDetailHead(); return; }
+  shown = sel; shownStatus = sel.status;
+  const r = sel;
+  const viewer = el("div", "viewer");
+  const img = el("img"); img.src = r.url; img.alt = "Foto van " + r.file.name;
+  viewer.append(img);
+  viewer.title = "Klik om in te zoomen";
+  viewer.onclick = () => viewer.classList.toggle("zoom");
+
+  const form = el("div", "form");
+  const head = el("header");
+  head.append(el("span", "pill"), el("p", "newname"), el("p", "file", r.file.name));
+  form.append(head);
+  if (isErr(r)) form.append(el("p", "err-msg", r.status.replace(/^fout: /, "Lezen mislukt: ") + ". Vul de gegevens zelf in of lees opnieuw."));
+
+  const field = (k, label, attrs = {}) => {
+    const w = el("div", "field"); w.dataset.k = k;
+    const id = "f-" + k;
+    const lab = el("label", null, label); lab.htmlFor = id;
+    const inp = el("input"); inp.id = id; Object.assign(inp, attrs);
+    inp.value = k === "totaal" ? (r.totaal === null ? "" : String(r.totaal).replace(".", ",")) : k === "datum" ? fmtDate(r.datum) : r[k];
+    inp.oninput = () => {
+      const v = inp.value.trim();
+      if (k === "totaal") { const n = Number(v.replace(/\s/g, "").replace(",", ".")); r.totaal = v === "" || isNaN(n) ? null : n; }
+      else if (k === "datum") { const m = v.match(/^(\d{1,2})[-./](\d{1,2})[-./](\d{4})$/) || v.match(/^(\d{4})(\d{2})(\d{2})$/); r.datum = !m ? "" : m[1].length === 4 ? m[1] + m[2] + m[3] : m[3] + m[2].padStart(2, "0") + m[1].padStart(2, "0"); }
+      else r[k] = k === "valuta" ? v.toUpperCase() : v;
+      if (r.status !== "klaar" && !isBusy(r)) r.status = "klaar"; // handmatig ingevuld
+      renderList(); renderBar(); updateDetailHead();
+    };
+    inp.onkeydown = (e) => { if (e.key === "Enter") approve(); };
+    w.append(lab, inp);
+    return w;
+  };
+  const row2 = el("div", "row2");
+  row2.append(field("totaal", "Totaal", { inputMode: "decimal", placeholder: "0,00" }), field("valuta", "Valuta", { maxLength: 3 }));
+  form.append(field("datum", "Datum", { placeholder: "dd-mm-jjjj" }), field("winkel", "Winkel"), row2, field("opmerking", "Opmerking"));
+
+  const actions = el("div", "form-actions");
+  const ok = el("button", "btn primary", "Klopt, volgende"); ok.onclick = approve;
+  const del = el("button", "btn ghost", "Verwijderen"); del.onclick = () => remove(r);
+  actions.append(ok, del);
+  form.append(actions, el("p", "kbd", "Enter bevestigt. Pijltjes in de lijst wisselen van bon."));
+  d.replaceChildren(viewer, form);
+  updateDetailHead();
+}
+
+function updateDetailHead() {
+  if (!sel) return;
+  const st = state(sel), pill = $("#detail .pill");
+  if (!pill) return;
+  pill.className = "pill " + st; pill.textContent = LABEL[st];
+  $("#detail .newname").textContent = newNames(rows)[rows.indexOf(sel)];
+  const miss = sel.status === "klaar" ? missing(sel) : [];
+  for (const f of document.querySelectorAll("#detail .field")) f.classList.toggle("missing", miss.includes(f.dataset.k));
+}
+
+function renderBar() {
+  const done = rows.filter((r) => !isBusy(r)).length, read = rows.filter((r) => r.status === "klaar").length;
+  const busy = rows.some((r) => r.status.startsWith("bezig"));
+  $("#prog").style.transform = `scaleX(${rows.length ? done / rows.length : 0})`;
+  const parts = [`${rows.length} ${rows.length === 1 ? "bon" : "bonnen"}`];
+  if (busy) parts.push(`${done} van ${rows.length} gelezen`);
+  else {
+    const c = rows.filter(needsCheck).length, e = rows.filter(isErr).length, w = rows.filter((r) => r.status === "wacht").length;
+    if (w) parts.push(`${w} nog te lezen`);
+    if (c) parts.push(`${c} te controleren`);
+    if (e) parts.push(`${e} mislukt`);
+    if (!w && !c && !e && read) parts.push("alles gecontroleerd");
+  }
+  $("#summary").textContent = parts.join(", ");
+  const sums = {};
+  for (const r of rows) if (r.totaal !== null) sums[r.valuta] = (sums[r.valuta] || 0) + r.totaal;
+  const [main, ...rest] = Object.entries(sums).sort((a, b) => (a[0] === "EUR" ? -1 : b[0] === "EUR" ? 1 : 0));
+  $("#sum").replaceChildren(...(main ? [el("small", null, "Totaal"), document.createTextNode(money(main[1], main[0]) + rest.map(([c, v]) => " + " + money(v, c)).join(""))] : []));
+  $("#run").disabled = busy || !rows.some((r) => r.status !== "klaar");
+  $("#run").textContent = busy ? "Bezig met lezen…" : rows.some((r) => r.status === "klaar") && rows.some((r) => r.status !== "klaar") ? "Rest lezen" : "Bonnen lezen";
+  $("#dl").disabled = busy || !rows.length;
+}
+
+function select(r, focusList) {
+  sel = r;
+  renderList(); renderDetail(true);
+  $("#list .item[aria-selected=true]")?.scrollIntoView({ block: "nearest" });
+  if (focusList) $("#list").focus();
+}
+function approve() {
+  if (!sel) return;
+  sel.ok = true;
+  if (sel.status !== "klaar" && !isBusy(sel)) sel.status = "klaar";
+  const list = visible(), i = list.indexOf(sel);
+  const next = filter === "all" ? list[i + 1] : visible().find((r) => r !== sel) ;
+  render();
+  if (next) select(next);
+  $("#f-datum")?.focus();
+}
+function remove(r) {
+  const list = visible(), i = list.indexOf(r);
+  URL.revokeObjectURL(r.url);
+  rows.splice(rows.indexOf(r), 1);
+  sel = list[i + 1] || list[i - 1] || null;
+  render();
+}
+$("#list").onkeydown = (e) => {
+  if (!["ArrowDown", "ArrowUp"].includes(e.key)) return;
+  e.preventDefault();
+  const list = visible(), i = list.indexOf(sel);
+  const n = list[Math.max(0, Math.min(list.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))];
+  if (n) select(n, true);
+};
+for (const b of document.querySelectorAll(".filters button")) b.onclick = () => { filter = b.dataset.filter; const v = visible(); if (!v.includes(sel)) sel = v[0] || sel; render(); };
+
+const engine = () => document.querySelector("input[name=engine]:checked").value;
+function showEngine() {
+  const e = engine();
+  $("#keyrow").hidden = e === "local";
+  $("#gemrow").hidden = e !== "gemini";
+  $("#key").placeholder = e === "claude" ? "sk-ant-…" : "AIza…";
+  $("#keylabel").textContent = e === "claude" ? "Anthropic API-key" : "Google AI Studio API-key";
+  for (const n of document.querySelectorAll("[data-for]")) n.hidden = n.dataset.for !== e;
+}
+
+async function runAll() {
+  const e = engine(), key = $("#key").value.trim();
+  if (e !== "local" && !key) { $("#key").setCustomValidity("Vul je API-key in om bonnen te lezen."); $("#key").reportValidity(); return; }
+  let read, parallel;
+  if (e === "claude") {
+    const client = new Anthropic({ apiKey: key, dangerouslyAllowBrowser: true, maxRetries: 3 });
+    read = (f) => readClaude(client, f); parallel = 4;
+  } else if (e === "gemini") {
+    const model = $("#gemmodel").value.trim();
+    read = (f) => readGemini(key, model, f); parallel = 2;
+  } else {
+    read = readLocal; parallel = 1; // OCR is zwaar voor de processor
+  }
+  const todo = rows.filter((r) => r.status !== "klaar");
+  todo.forEach((r) => (r.status = "bezig"));
+  if (!sel) sel = todo[0];
+  render();
+  let next = 0;
+  const worker = async () => {
+    while (next < todo.length) {
+      const r = todo[next++];
+      try {
+        r.status = "bezig…";
+        render();
+        Object.assign(r, await read(r.file), { status: "klaar", ok: false, local: e === "local" });
+      } catch (err) {
+        r.status = "fout: " + (err.status === 401 ? "ongeldige API-key" : err?.message ?? String(err));
+      }
+      render();
+    }
+  };
+  await Promise.all(Array.from({ length: parallel }, worker));
+  render();
+}
+
+async function download() {
+  const btn = $("#dl"), label = btn.textContent;
+  btn.disabled = true; btn.textContent = "Zip maken…";
+  try {
+    const names = newNames(rows);
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet("Kassabonnen", { views: [{ state: "frozen", ySplit: 1 }] });
+    ws.columns = [
+      { header: "Nr", width: 5 }, { header: "Origineel bestand", width: 24 }, { header: "Nieuwe naam", width: 34 },
+      { header: "Datum", width: 12, style: { numFmt: "dd-mm-yyyy" } }, { header: "Winkel", width: 22 },
+      { header: "Totaalbedrag", width: 13, style: { numFmt: "#,##0.00" } }, { header: "Valuta", width: 8 },
+      { header: "Opmerking", width: 60 },
+    ];
+    ws.getRow(1).font = { bold: true };
+    rows.forEach((r, i) => {
+      const d = /^\d{8}$/.test(r.datum) ? new Date(Date.UTC(+r.datum.slice(0, 4), +r.datum.slice(4, 6) - 1, +r.datum.slice(6))) : null;
+      ws.addRow([i + 1, r.file.name, names[i], d, r.winkel, r.totaal, r.valuta, isErr(r) ? `${r.status}; ${r.opmerking}` : r.opmerking]);
+    });
+    ws.autoFilter = "A1:H1";
+    const zip = new JSZip();
+    zip.file("kassabonnen.xlsx", await wb.xlsx.writeBuffer());
+    rows.forEach((r, i) => zip.file("fotos/" + names[i], r.file)); // originele bytes, nieuwe naam
+    const blob = await zip.generateAsync({ type: "blob" });
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: "kassabonnen.zip" });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  } finally {
+    btn.textContent = label; btn.disabled = false;
+  }
+}
+
+function wipe() {
+  if (rows.length && !confirm(`Alle ${rows.length} bonnen en je API-key wissen?`)) return;
+  rows.forEach((r) => URL.revokeObjectURL(r.url));
+  rows = []; sel = null; filter = "all";
+  $("#key").value = "";
+  tess?.terminate();
+  tess = null;
+  render();
+}
+for (const r of document.querySelectorAll("input[name=engine]")) r.onchange = showEngine;
+showEngine();
+
+for (const id of ["#folder", "#files", "#more"]) $(id).onchange = (e) => { addFiles(e.target.files); e.target.value = ""; };
+$("#run").onclick = runAll;
+$("#dl").onclick = download;
+$("#wipe").onclick = wipe;
+$("#key").oninput = () => $("#key").setCustomValidity("");
+
+// Overal op de pagina kunnen slepen
+let depth = 0;
+const veil = $("#dropveil");
+addEventListener("dragenter", (e) => { if (e.dataTransfer?.types.includes("Files")) { depth++; veil.hidden = false; } });
+addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; veil.hidden = true; } });
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("drop", async (e) => { e.preventDefault(); depth = 0; veil.hidden = true; addFiles(await filesFromDrop(e.dataTransfer)); });
+window.onbeforeunload = () => (rows.length ? true : undefined);
+render();
