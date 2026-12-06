@@ -18,6 +18,8 @@ const cases = [
   ["29-96-2924 14:02", "dmy", "20240629"],          // OCR: 0 als 9 gelezen
   ["Datum: 23.91.2024 10:31", "dmy", "20240123"],
   ["kassa 29-06-2024\n12-99-2024", "dmy", "20240629"], // echte datum wint van gerepareerde
+  ["1/3/1905      17:58:55     4000037", "dmy", "19050301"], // demobon Exact
+  ["artikel 12/03/1985\nkassa 05-06-2024", "dmy", "20240605"], // recente datum gaat voor
   ["Datum: 07/04/2024\nbetaald 03/02/2024", "mdy", "20240704"], // regel met 'datum' wint
 ];
 let fail = 0;

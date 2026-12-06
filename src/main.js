@@ -144,7 +144,7 @@ const MONTHS = { jan: 1, feb: 2, mrt: 3, maa: 3, mar: 3, apr: 4, mei: 5, may: 5,
 const ymd = (y, mo, d) => {
   if (y < 100) y += 2000;
   const t = new Date(Date.UTC(y, mo - 1, d));
-  if (y < 2000 || y > new Date().getFullYear() + 1 || t.getUTCMonth() !== mo - 1 || t.getUTCDate() !== d) return null;
+  if (y < 1900 || y > new Date().getFullYear() + 1 || t.getUTCMonth() !== mo - 1 || t.getUTCDate() !== d) return null;
   return `${y}${String(mo).padStart(2, "0")}${String(d).padStart(2, "0")}`;
 };
 
@@ -185,7 +185,8 @@ export function findDate(text, order = dateOrder()) {
       if (!v) continue;
       // voorkeur: regel met "datum"/"date" of een tijd erbij
       const score = (/dat(um|e)|tijd|time/i.test(line) ? 2 : 0) + (/\d{1,2}[:.]\d{2}(?![.,]?\d)/.test(line.replace(m[0], "")) ? 1 : 0) - (fixed ? 0.5 : 0);
-      if (!best || score > best.score) best = { v, score };
+      const sc = score - (v < "2000" ? 1 : 0); // oude jaartallen mogen, maar een recente datum gaat voor
+      if (!best || sc > best.score) best = { v, score: sc };
     }
   }
   return best?.v || "";
