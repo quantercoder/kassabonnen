@@ -2,7 +2,8 @@
 
 Een webpagina, zonder eigen server. Je uploadt foto's van kassabonnen en krijgt `kassabonnen.zip` terug. Daarin zitten:
 - `kassabonnen.xlsx` met per bon de datum, de winkel en het totaalbedrag;
-- de map `fotos/`, met de foto's hernoemd naar `JJJJMMDD winkel.jpg`. Dubbele namen krijgen " (2)", " (3)" enzovoort.
+- `rename.bat`: zet hem in de map met je originele foto's en dubbelklik. Hij hernoemt ze naar `JJJJMMDD winkel.jpg`. Bestaat een naam al, dan komt er " (2)", " (3)" enzovoort achter. Er wordt nooit iets overschreven;
+- de map `fotos/`, met kopieën van de foto's die al hernoemd zijn.
 
 ## Drie manieren om te lezen
 | Keuze | Nauwkeurigheid | Kosten | Waar gaan je foto's heen |

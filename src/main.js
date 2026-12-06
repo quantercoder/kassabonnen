@@ -270,13 +270,51 @@ async function readLocal(file) {
 }
 
 // ---------- bestandsnamen ----------
-const clean = (s) => s.replace(/[<>:"/\\|?*\x00-\x1f]/g, "").replace(/\s+/g, " ").trim().replace(/[. ]+$/, "");
+// %^! worden ook weggehaald: die breken rename.bat
+const clean = (s) => s.replace(/[<>:"/\\|?*%^!\x00-\x1f]/g, "").replace(/\s+/g, " ").trim().replace(/[. ]+$/, "");
 const ext = (name) => (name.match(/\.[^.]+$/)?.[0] || ".jpg").toLowerCase();
+
+const baseName = (r) => `${/^\d{8}$/.test(r.datum) ? r.datum : "datum onbekend"} ${clean(r.winkel) || "onbekend"}`;
+
+// rename.bat: hernoemt de originele foto's in hun eigen map. Duplicaat-veilig: bestaat de naam al,
+// dan " (2)", " (3)" enz. Niets wordt overschreven.
+export function renameBat(list) {
+  const q = (s) => s.replace(/%/g, "%%%%"); // % door bat én door `call` heen: vier keer
+  const lines = list.map((r) => `call :doren "${q(r.file.name)}" "${baseName(r)}" "${ext(r.file.name)}"`);
+  return [
+    "@echo off",
+    "rem Hernoemt kassabonfoto's naar \"JJJJMMDD winkel.jpg\". Zet dit bestand in de map met de foto's en dubbelklik.",
+    "rem Bestaat een naam al, dan wordt \" (2)\", \" (3)\" enz. toegevoegd. Er wordt nooit iets overschreven.",
+    "chcp 65001 >nul",
+    'cd /d "%~dp0"',
+    ...lines,
+    "echo Klaar.",
+    "pause",
+    "goto :eof",
+    "",
+    ":doren",
+    'set "src=%~1"',
+    'set "base=%~2"',
+    'set "ext=%~3"',
+    'if not exist "%src%" (echo Niet gevonden: "%src%"& goto :eof)',
+    'set "dst=%base%%ext%"',
+    "set n=1",
+    ":loop",
+    'if not exist "%dst%" goto doit',
+    "set /a n+=1",
+    'set "dst=%base% (%n%)%ext%"',
+    "goto loop",
+    ":doit",
+    'ren "%src%" "%dst%"',
+    "goto :eof",
+    "",
+  ].join("\r\n");
+}
 
 export function newNames(list) {
   const used = new Set();
   return list.map((r) => {
-    const base = `${/^\d{8}$/.test(r.datum) ? r.datum : "datum onbekend"} ${clean(r.winkel) || "onbekend"}`;
+    const base = baseName(r);
     const e = ext(r.file.name);
     let name = base + e, n = 1;
     while (used.has(name.toLowerCase())) name = `${base} (${++n})${e}`;
@@ -545,6 +583,7 @@ async function download() {
     ws.autoFilter = "A1:H1";
     const zip = new JSZip();
     zip.file("kassabonnen.xlsx", await wb.xlsx.writeBuffer());
+    zip.file("rename.bat", renameBat(rows));
     rows.forEach((r, i) => zip.file("fotos/" + names[i], r.file)); // originele bytes, nieuwe naam
     const blob = await zip.generateAsync({ type: "blob" });
     const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: "kassabonnen.zip" });
