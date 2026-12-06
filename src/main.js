@@ -193,11 +193,12 @@ export function findDate(text, order = dateOrder()) {
 }
 const normalizeDate = (s) => (typeof s === "string" ? findDate(s) : "");
 
-export function parseReceiptText(text) {
+export function parseReceiptText(text, logo = "") {
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
   // winkel: bekende keten, anders de eerste regel met echte letters
   let winkel = STORE_RE.find(([, re]) => re.test(text))?.[0];
   if (!winkel && /\bAH\b/.test(text)) winkel = "Albert Heijn";
+  if (!winkel) winkel = logo;
   if (!winkel) winkel = (lines.find((l) => /[a-z]{3,}/i.test(l)) || "").replace(/[^\p{L}\p{N}&' -]/gu, "").trim().slice(0, 30);
   const datum = findDate(text);
   // totaal: regel met een totaal-woord, anders het grootste bedrag
@@ -215,9 +216,53 @@ export function parseReceiptText(text) {
   return { datum, winkel, totaal, valuta: /PLN|zł/i.test(text) ? "PLN" : "EUR", opmerking: "lokaal gelezen, controleer" + (mist.length ? `; ${mist.join(" en ")} niet gevonden` : "") };
 }
 
+// Logo's zijn vaak lichte letters in een donker vlak. Lichte pixels die links én rechts door donker
+// worden ingesloten worden inkt, de rest papier: zo houdt Tesseract alleen de logoletters over.
+function logoLetters(src, frac = 0.4) {
+  const W = src.width, H = Math.round(src.height * frac);
+  const p = src.getContext("2d").getImageData(0, 0, W, H).data;
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const g = c.getContext("2d");
+  const out = g.createImageData(W, H), o = out.data;
+  o.fill(255);
+  const dark = (x, y) => p[(y * W + x) * 4] < 128;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; ) {
+      if (dark(x, y)) { x++; continue; }
+      const s = x;
+      while (x < W && !dark(x, y)) x++;
+      if (s > 0 && x < W && x - s < W * 0.25) for (let k = s; k < x; k++) { const i = (y * W + k) * 4; o[i] = o[i + 1] = o[i + 2] = 0; }
+    }
+  }
+  g.putImageData(out, 0, 0);
+  return c;
+}
+
+const SKIP = /kassa|bon\b|welkom|bedankt|danken|btw|vat|datum|date|tel\b|www|http|@|filiaal|adres|klant/i;
+// Winkelnaam uit de opmaak: de grootste, betrouwbaar gelezen tekst in het bovenste deel van de bon.
+function logoName(results) {
+  let best = null;
+  for (const { data, top, H } of results)
+    for (const b of data.blocks || []) for (const p of b.paragraphs) for (const l of p.lines) {
+      const text = l.text.replace(/[^\p{L}\p{N}&' -]/gu, " ").replace(/\s+/g, " ").trim();
+      const letters = (text.match(/\p{L}/gu) || []).length, digits = (text.match(/\d/g) || []).length;
+      if (l.confidence < 55 || letters < 3 || digits > letters / 3 || SKIP.test(text)) continue;
+      if (!top && l.bbox.y0 > H * 0.4) continue;
+      const h = Math.max(...l.words.map((w) => w.bbox.y1 - w.bbox.y0));
+      if (!best || h > best.h) best = { h, text };
+    }
+  return best ? best.text.slice(0, 30) : "";
+}
+
 async function readLocal(file) {
-  const { data } = await (await getTess()).recognize(await enhance(file));
-  return { ...parseReceiptText(data.text), ocr: data.text };
+  const t = await getTess(), img = await enhance(file), out = { text: true, blocks: true };
+  const main = (await t.recognize(img, {}, out)).data;
+  const inv = (await t.recognize(logoLetters(img), {}, out)).data;
+  const text = main.text + "\n" + inv.text;
+  const r = parseReceiptText(main.text, STORE_RE.some(([, re]) => re.test(text)) ? "" : logoName([{ data: main, top: false, H: img.height }, { data: inv, top: true }]));
+  if (!STORE_RE.some(([, re]) => re.test(main.text))) { const k = STORE_RE.find(([, re]) => re.test(inv.text)); if (k) r.winkel = k[0]; }
+  return { ...r, ocr: main.text + (inv.text.trim() ? "\n--- logo ---\n" + inv.text : "") };
 }
 
 // ---------- bestandsnamen ----------
