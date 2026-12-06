@@ -48,7 +48,8 @@ svg { flex: none; }
 .field label { font-size: .78rem; font-weight: 600; color: var(--muted); }
 input[type=password], input[type=text], input:not([type]) {
   font: inherit; color: inherit; padding: .45rem .6rem; border: 1px solid var(--line-strong); border-radius: var(--r-sm); background: var(--surface); width: 100%; min-width: 0; }
-input:focus-visible { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+select { font: inherit; color: inherit; padding: .45rem .6rem; border: 1px solid var(--line-strong); border-radius: var(--r-sm); background: var(--surface); }
+select:focus-visible, input:focus-visible { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
 .hint { margin: .35rem 0 0; font-size: .8rem; color: var(--muted); }
 
 /* buttons */
@@ -152,3 +153,6 @@ main { flex: 1; display: flex; min-height: 0; padding: 1rem 1.5rem; }
   .bar-actions .btn { padding: .5rem .6rem; font-size: .875rem; }
 }
 @media (prefers-reduced-motion: reduce) { .fill { transition: none; } .pill.busy::before { animation: none; } }
+
+.ocr summary { cursor: pointer; font-size: .85rem; font-weight: 600; color: var(--muted); }
+.ocr pre { white-space: pre-wrap; font-size: .78rem; background: var(--sunk); padding: .6rem; border-radius: var(--r-sm); max-height: 14rem; overflow: auto; margin: .4rem 0 0; }

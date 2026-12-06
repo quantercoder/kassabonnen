@@ -22,10 +22,12 @@ const SCHEMA = {
 };
 
 const PROMPT = `Dit is een foto van een kassabon (of pinbon/pakbon). Lees de aankoopdatum, de winkel en het totaalbedrag.
-- datum: JJJJMMDD. Geen datum leesbaar: lege string.
+- datum: de aankoopdatum als JJJJMMDD (bv. 20240629). Die staat meestal bovenaan of onderaan, vaak naast de tijd of bij de pinbetaling (ook op een pinbon). Alleen als er echt geen datum op staat: lege string.
 - winkel: korte, herkenbare naam zonder vestiging of rechtsvorm (dus "Albert Heijn", niet "Albert Heijn 1234 B.V.").
 - totaal: het uiteindelijk betaalde totaal. Retour/geld terug: negatief. Onleesbaar: null.
 - opmerking: alleen bij iets bijzonders, kort: "alleen pinbon", "retour", "betaling geweigerd", "pakbon, geen factuur", "datum deels onleesbaar", "buitenlandse valuta", enz.`;
+
+const promptText = () => `${PROMPT}\n- De datum staat op deze bonnen in de volgorde ${ORDER_TEXT[dateOrder()]}. Zet hem om naar JJJJMMDD.`;
 
 // Verkleint de foto (scheelt kosten en tijd) en geeft base64-JPEG terug.
 async function toJpegB64(file, max = 1600) {
@@ -52,7 +54,7 @@ async function readClaude(client, file) {
       role: "user",
       content: [
         { type: "image", source: { type: "base64", media_type: "image/jpeg", data } },
-        { type: "text", text: PROMPT },
+        { type: "text", text: promptText() },
       ],
     }],
   });
@@ -60,7 +62,8 @@ async function readClaude(client, file) {
   if (res.stop_reason === "max_tokens") throw new Error("antwoord afgekapt");
   const text = res.content.find((b) => b.type === "text")?.text;
   if (!text) throw new Error("leeg antwoord");
-  return JSON.parse(text);
+  const r = JSON.parse(text);
+  return { ...r, datum: normalizeDate(r.datum) };
 }
 
 // ---------- engine 2: Google Gemini (gratis tier) ----------
@@ -70,7 +73,7 @@ async function readGemini(key, model, file) {
   const body = JSON.stringify({
     contents: [{ parts: [
       { inline_data: { mime_type: "image/jpeg", data } },
-      { text: PROMPT + "\nAntwoord alleen met JSON volgens dit schema:\n" + JSON.stringify(SCHEMA) },
+      { text: promptText() + "\nAntwoord alleen met JSON volgens dit schema:\n" + JSON.stringify(SCHEMA) },
     ] }],
     generationConfig: { responseMimeType: "application/json" },
   });
@@ -84,7 +87,7 @@ async function readGemini(key, model, file) {
     const text = json.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("");
     if (!text) throw new Error("leeg antwoord");
     const r = JSON.parse(text);
-    return { datum: r.datum || "", winkel: r.winkel || "", totaal: typeof r.totaal === "number" ? r.totaal : null, valuta: r.valuta || "EUR", opmerking: r.opmerking || "" };
+    return { datum: normalizeDate(r.datum), winkel: r.winkel || "", totaal: typeof r.totaal === "number" ? r.totaal : null, valuta: r.valuta || "EUR", opmerking: r.opmerking || "" };
   }
 }
 
@@ -133,18 +136,69 @@ const STORES = ["Albert Heijn", "Jumbo", "Lidl", "Aldi", "Vomar", "Dirk", "Plus"
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "\\s*").replace(/&/, "\\s*&\\s*");
 const STORE_RE = STORES.map((s) => [s, new RegExp(`(^|[^a-z])${esc(s).replace("McDonalds", "mc\\s*donald'?s")}([^a-z]|$)`, "i")]);
 
+// ---------- datum ----------
+// Volgorde van dag en maand op de bon: "mdy" (maand.dag.jaar) of "dmy" (dag-maand-jaar).
+const dateOrder = () => document.querySelector("#order")?.value || "dmy";
+const ORDER_TEXT = { mdy: "maand.dag.jaar (bv. 06.29.2024 = 29 juni 2024)", dmy: "dag-maand-jaar (bv. 29-06-2024 = 29 juni 2024)" };
+const MONTHS = { jan: 1, feb: 2, mrt: 3, maa: 3, mar: 3, apr: 4, mei: 5, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, okt: 10, oct: 10, nov: 11, dec: 12 };
+const ymd = (y, mo, d) => {
+  if (y < 100) y += 2000;
+  const t = new Date(Date.UTC(y, mo - 1, d));
+  if (y < 2000 || y > new Date().getFullYear() + 1 || t.getUTCMonth() !== mo - 1 || t.getUTCDate() !== d) return null;
+  return `${y}${String(mo).padStart(2, "0")}${String(d).padStart(2, "0")}`;
+};
+
+// Zoekt een datum in (OCR-)tekst. Kan tegen typische OCR-fouten: O/o voor 0, I/l/| voor 1, spaties of komma's als scheiding.
+export function findDate(text, order = dateOrder()) {
+  const t = text.replace(/(?<=\d)[Oo]|[Oo](?=\d)/g, "0").replace(/(?<=\d)[Il|]|[Il|](?=\d)/g, "1");
+  const pats = [ // scheidingsteken: - . / of , met eventueel spaties eromheen
+    [/(?<!\d)(20\d\d)\s*[-./,]\s*(\d{1,2})\s*[-./,]\s*(\d{1,2})(?!\d)/g, (m) => ymd(+m[1], +m[2], +m[3])],
+    [/(?<!\d)(\d{1,2})\s*[-./,]\s*(\d{1,2})\s*[-./,]\s*(\d{4}|\d{2})(?!\d)/g, (m) => {
+      let [a, b] = [+m[1], +m[2]];
+      if (order === "mdy" ? a > 12 && b <= 12 : b > 12 && a <= 12) [a, b] = [b, a]; // ondubbelzinnig: volgorde volgt uit de getallen
+      return order === "mdy" ? ymd(+m[3], a, b) : ymd(+m[3], b, a);
+    }],
+    [/(?<!\d)(\d{1,2})\s*[-. ]?\s*(jan|feb|mrt|maa|mar|apr|mei|may|jun|jul|aug|sep|okt|oct|nov|dec)[a-z]*\.?\s*[-. ]?\s*(\d{4}|\d{2})(?!\d)/gi, (m) => ymd(+m[3], MONTHS[m[2].toLowerCase()], +m[1])],
+    [/(?<!\d)(20\d\d)(\d\d)(\d\d)(?!\d)/g, (m) => ymd(+m[1], +m[2], +m[3])],
+  ];
+  // OCR leest een 0 met punt of streep (bonprinters) vaak als 9: probeer bij een onmogelijke datum
+  // 9 -> 0, met zo min mogelijk wijzigingen.
+  const fix90 = (m, fn) => {
+    const g = [m[1], m[2], m[3]], pos = [];
+    g.forEach((s, gi) => [...s].forEach((c, ci) => c === "9" && pos.push([gi, ci])));
+    if (!pos.length || pos.length > 6 || !/^\d+$/.test(g.join(""))) return null;
+    let best = null;
+    for (let mask = 1; mask < 1 << pos.length; mask++) {
+      const gs = g.map((s) => [...s]);
+      pos.forEach(([gi, ci], k) => { if ((mask >> k) & 1) gs[gi][ci] = "0"; });
+      const v = fn([m[0], ...gs.map((x) => x.join(""))]);
+      const n = mask.toString(2).replace(/0/g, "").length;
+      if (v && (!best || n < best.n)) best = { v, n };
+    }
+    return best?.v || null;
+  };
+  let best = null;
+  for (const line of t.split("\n")) {
+    for (const [re, fn] of pats) for (const m of line.matchAll(re)) {
+      let v = fn(m), fixed = false;
+      if (!v) { v = fix90(m, fn); fixed = true; }
+      if (!v) continue;
+      // voorkeur: regel met "datum"/"date" of een tijd erbij
+      const score = (/dat(um|e)|tijd|time/i.test(line) ? 2 : 0) + (/\d{1,2}[:.]\d{2}(?![.,]?\d)/.test(line.replace(m[0], "")) ? 1 : 0) - (fixed ? 0.5 : 0);
+      if (!best || score > best.score) best = { v, score };
+    }
+  }
+  return best?.v || "";
+}
+const normalizeDate = (s) => (typeof s === "string" ? findDate(s) : "");
+
 export function parseReceiptText(text) {
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
   // winkel: bekende keten, anders de eerste regel met echte letters
   let winkel = STORE_RE.find(([, re]) => re.test(text))?.[0];
   if (!winkel && /\bAH\b/.test(text)) winkel = "Albert Heijn";
   if (!winkel) winkel = (lines.find((l) => /[a-z]{3,}/i.test(l)) || "").replace(/[^\p{L}\p{N}&' -]/gu, "").trim().slice(0, 30);
-  // datum: eerste geldige d-m-j of j-m-d
-  let datum = "";
-  for (const m of text.matchAll(/(\d{4})[-./](\d{1,2})[-./](\d{1,2})|(\d{1,2})[-./](\d{1,2})[-./](\d{2,4})/g)) {
-    const [y, mo, d] = m[1] ? [+m[1], +m[2], +m[3]] : [+m[6] < 100 ? 2000 + +m[6] : +m[6], +m[5], +m[4]];
-    if (y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) { datum = `${y}${String(mo).padStart(2, "0")}${String(d).padStart(2, "0")}`; break; }
-  }
+  const datum = findDate(text);
   // totaal: regel met een totaal-woord, anders het grootste bedrag
   const amount = (l) => { const m = l.match(/(-?)\s*(\d{1,5})[.,](\d{2})(?!\d)/g); if (!m) return null; const v = m.at(-1).replace(/\s/g, "").replace(",", "."); return Number(v); };
   let totaal = null;
@@ -162,7 +216,7 @@ export function parseReceiptText(text) {
 
 async function readLocal(file) {
   const { data } = await (await getTess()).recognize(await enhance(file));
-  return parseReceiptText(data.text);
+  return { ...parseReceiptText(data.text), ocr: data.text };
 }
 
 // ---------- bestandsnamen ----------
@@ -294,6 +348,12 @@ function renderDetail(force) {
   const row2 = el("div", "row2");
   row2.append(field("totaal", "Totaal", { inputMode: "decimal", placeholder: "0,00" }), field("valuta", "Valuta", { maxLength: 3 }));
   form.append(field("datum", "Datum", { placeholder: "dd-mm-jjjj" }), field("winkel", "Winkel"), row2, field("opmerking", "Opmerking"));
+
+  if (r.ocr) {
+    const det = el("details", "ocr");
+    det.append(el("summary", null, "Herkende tekst"), el("pre", null, r.ocr.trim() || "(geen tekst herkend)"));
+    form.append(det);
+  }
 
   const actions = el("div", "form-actions");
   const ok = el("button", "btn primary", "Klopt, volgende"); ok.onclick = approve;
