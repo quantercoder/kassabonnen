@@ -132,9 +132,12 @@ async function enhance(file, max = 2200) {
 const STORES = ["Albert Heijn", "Jumbo", "Lidl", "Aldi", "Vomar", "Dirk", "Plus", "Coop", "Spar", "Hoogvliet", "DekaMarkt", "Poiesz",
   "Action", "Kruidvat", "HEMA", "Etos", "Trekpleister", "H&M", "Primark", "Zeeman", "Wibra", "Blokker", "Xenos", "Karwei", "Gamma",
   "Praxis", "Hornbach", "IKEA", "Rituals", "Douglas", "MediaMarkt", "Coolblue", "Intertoys", "Bruna", "McDonalds", "Burger King",
-  "KFC", "Starbucks", "Subway", "Holland & Barrett", "Big Bazar", "Flying Tiger", "Normal", "Rossmann", "dm"];
+  "KFC", "Starbucks", "Subway", "Holland & Barrett", "Big Bazar", "Flying Tiger", "Rossmann", "dm"];
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "\\s*").replace(/&/, "\\s*&\\s*");
-const STORE_RE = STORES.map((s) => [s, new RegExp(`(^|[^a-z])${esc(s).replace("McDonalds", "mc\\s*donald'?s")}([^a-z]|$)`, "i")]);
+const STORE_RE = STORES.map((s) => [s, new RegExp(`(^|[^a-z0-9])${esc(s).replace("McDonalds", "mc\\s*donald'?s")}([^a-z]|$)`, "i")]);
+// winkels waarvan de naam alleen als logo op de bon staat: herkennen aan vaste tekst
+STORE_RE.push(["Vomar", /voordeel[^a-z]{0,12}markt|filiaal:?\s*van\s*d|606824/i], ["Action", /betaalmethode|betaalwijze\s*\(n\)/i],
+  ["Parkeren VUmc", /arke+rb.{0,4}ij?f\s*vu|vu-?vumc/i]);
 
 // ---------- datum ----------
 // Volgorde van dag en maand op de bon: "mdy" (maand.dag.jaar) of "dmy" (dag-maand-jaar).
@@ -195,28 +198,42 @@ const normalizeDate = (s) => (typeof s === "string" ? findDate(s) : "");
 
 export function parseReceiptText(text, logo = "") {
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
-  // winkel: bekende keten, anders de eerste regel met echte letters
+  // winkel: bekende keten, anders de eerste regel met echte letters die geen adres/telefoon (cijfers)
+  // of soort bon is; van een website blijft de naam over (www.bapsang.nl -> bapsang)
   let winkel = STORE_RE.find(([, re]) => re.test(text))?.[0];
   if (!winkel && /\bAH\b/.test(text)) winkel = "Albert Heijn";
   if (!winkel) winkel = logo;
-  if (!winkel) winkel = (lines.find((l) => /[a-z]{3,}/i.test(l)) || "").replace(/[^\p{L}\p{N}&' -]/gu, "").trim().slice(0, 30);
+  if (!winkel) winkel = (lines.find((l) => /[a-z]{3,}/i.test(l) && !/\d|^\W*k?[wu]i?ta?nt|kassabon|klantenbon/i.test(l)) || "")
+    .replace(/^.*www\.|\.[a-z]{2,3}\W*$/gi, "").replace(/[^\p{L}\p{N}&' -]/gu, "").trim().slice(0, 30);
   const datum = findDate(text);
-  // totaal: regel met een totaal-woord, anders het grootste bedrag
   // bedrag: laatste bedrag op de regel. 1.234,56 mag; één losse cijfer na de centen aan het eind van
   // de regel is een verkeerd gelezen €-teken ("7,608" = 7,60€).
-  const amount = (l) => {
-    const m = [...l.matchAll(/(-)?\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})[.,](\d{2})(?:\d(?=\s*$))?(?!\d)/g)].at(-1);
+  const amount = (l, first = false) => {
+    const m = [...l.matchAll(/(-)?\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})[.,](\d{2})(?:\d(?=\s*$))?(?!\d)/g)].at(first ? 0 : -1);
     return m ? Number(`${m[1] || ""}${m[2].replace(/\./g, "")}.${m[3]}`) : null;
   };
-  let totaal = null;
-  for (const kw of [/te\s*betalen|totaal|total|summe/i, /betaald|pin|bedrag|contant/i]) {
-    const l = lines.find((x) => kw.test(x) && amount(x) !== null);
-    if (l) { totaal = amount(l); break; }
-  }
+  // totaal: stemmen. Elke regel die naar het eindbedrag wijst geeft zijn bedrag punten; het bedrag met
+  // de meeste punten wint. Subtotaal, BTW-regels en "Totaal net" zijn geen eindbedrag. OCR verminkt vaak
+  // één van de regels (op Vomar-bonnen meestal de grote "Totaal"), de andere wijzen dan toch hetzelfde aan.
+  const votes = new Map();
+  const vote = (v, w) => v && votes.set(v, (votes.get(v) || 0) + w);
+  lines.forEach((l, i) => {
+    const v = amount(l);
+    if (/sub\s*tota/i.test(l)) return vote(v, 1);
+    // kop "TOTAAL INCL.BTW  TOTAAL BEDRAG  BTW-TOTAAL": het eerste bedrag eronder is het totaal
+    if (/tota.*incl/i.test(l) && v === null) return vote(amount(lines[i + 1] || "", true), 3);
+    if (/btw|incl|excl|\bnet|voordeel|korting|\d\s*x\s/i.test(l)) return;
+    if (/te\s*betalen|tota|otaa|summe/i.test(l)) return v === null && /:\s*$/.test(l) ? vote(amount(lines[i + 1] || ""), 3) : vote(v, 3);
+    if (/visa|debit|maestro|master|v\s*pay|\bpin\b|contant|cash|betaal|gegeven/i.test(l)) return vote(v, 3);
+    if (/:\s*-?[\d.,]+\s*eur\W*$/i.test(l)) return vote(v, 3); // "Totaal: 21,77 EUR" met verminkt woord
+    if (/eur\s*$|€/i.test(l)) vote(v, 1);
+  });
+  let totaal = votes.size ? [...votes].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0][0] : null;
   if (totaal === null) {
     const all = lines.map(amount).filter((v) => v !== null);
     if (all.length) totaal = Math.max(...all);
   }
+  if (totaal > 0 && /terugbetaling/i.test(text)) totaal = -totaal; // retourbon: geld terug
   const mist = [!datum && "datum", totaal === null && "bedrag"].filter(Boolean);
   return { datum, winkel, totaal, valuta: /PLN|zł/i.test(text) ? "PLN" : "EUR", opmerking: "lokaal gelezen, controleer" + (mist.length ? `; ${mist.join(" en ")} niet gevonden` : "") };
 }

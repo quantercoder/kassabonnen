@@ -10,6 +10,16 @@ const cases = [
   ["E-POS Globe\n1/3/1905 17:58:55 4000037\nTotal 6545,00\nCash 6545,00", { datum: "19050301", totaal: 6545 }],
   ["MediaMarkt\nTV 1.299,00\nTOTAAL 1.299,00\n03-03-2024", { winkel: "MediaMarkt", totaal: 1299 }],
   ["H&M\nRetour\nTOTAAL -15,43\n11.08.2023", { winkel: "H&M", totaal: -15.43, datum: "20230811" }],
+  // 2607-set (Vomar): Subtotaal is niet het totaal, grote "Totaal" vaak onleesbaar, logo niet als tekst
+  ["mas\nMARKT\nFiliaal: Van Danplein 9\n70564 - 26/07/2026 11:30\nsubtotaal 18,97\n‚ STotaal (6,31\nì visa Debit 15,31\nTOTAAL INCL.BTW TOTAAL BEDRAG BTU-TOTAAL\n15,31 14,05 1,26\nTotaal: 15,31 EUR", { winkel: "Vomar", totaal: 15.31, datum: "20260726" }],
+  ["| VOORDEEL\n| MARKT\n| Subtotaal 14,03\n$Totaal 4,5\nVisa Debit 4,15\nTOTAAL INCL.BTU TOTAAL BEDRAG BTU-TOTAAL\n9,75 8,4 0,8\nTotaal: 4.75 EUR", { winkel: "Vomar", totaal: 9.75 }],
+  ["hant Oasshrijving Priss Bedrag\nFiliaal: Van Danplgin 9\nSubtotaa) 24,77\nTotaal 0,1\nVisa Debit 21,7\notaal: 21,77 EUR", { winkel: "Vomar", totaal: 21.77 }],
+  ["Filiaal: Van Danplgin 9\nSubtotaa) 24,17\nTotaal HBI\nVisa Deit 2,71\nTOTAAL JC .IU IUIKAL BLORAG BTW-TOTAAL\noiaal: 21,77 EUR", { totaal: 21.77 }],
+  ["‚OO\n|\nProostwetering 80 L\n3543 AJ Utrecht\nwww.bapsangbbq.nl\nTotaal 137,85", { winkel: "bapsangbbq", totaal: 137.85 }],
+  ["Subtotaal 73,49\n{Totaal 34\n| Visa Debit 3,49\n{TOTAAL INCL.BTU _ TOTAAL BEDRAG BTW-TOTAAL\n| -3,49 -3,20 -0,29\nTERUGBETALING\n| Totaal: 3,49 EUR\nTelefoon: 0299-606824", { winkel: "Vomar", totaal: -3.49 }],
+  // Action (logo niet gelezen; "P400Plus" is geen Plus), parkeerkwitantie ("Total net" is zonder btw)
+  ["1006 Purmerend\nVan Damplein 8\nTOTAAL [1] 1,33\nBETAALMETHODE |\nPIN 1,33\nP400Plus-806432187\nTotaal € 1.53", { winkel: "Action", totaal: 1.33 }],
+  ["Witantie\narkeerbedrijf VU-VUmc bv\nDatum 20-08-2026 15:40\nBedrag 7,00 EUR\nGegeven 7,00 EUR\nTotaal:\n7,00 EUR\nTotal net 5,19 EUR", { winkel: "Parkeren VUmc", totaal: 7, datum: "20260820" }],
 ];
 let fail = 0;
 for (const [text, want] of cases) {
