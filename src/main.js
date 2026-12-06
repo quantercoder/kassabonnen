@@ -105,10 +105,16 @@ async function getTess() {
   return tess;
 }
 
-// Grijs + contrast oprekken + vergroten: helpt OCR flink bij vale bonnen.
-async function enhance(file, max = 2200) {
+// Grijs + contrast oprekken + schalen: helpt OCR flink bij vale bonnen. Drie schalen, want elke
+// schaal leest andere cijfers verkeerd; samen stemmen ze de fouten weg.
+const SCALES = {
+  std: (w, h) => Math.min(2, 2200 / Math.max(w, h)), // hele bon klein: goed voor de opbouw
+  wide: (w, h) => Math.min(2.5, 1800 / w, 12000 / h), // breed: kleine bonprinter-cijfers groot
+  nat: (w, h) => Math.min(1, 6000 / h), // origineel formaat
+};
+async function enhance(file, scale = "std") {
   const bmp = await createImageBitmap(file);
-  const s = Math.min(2, max / Math.max(bmp.width, bmp.height));
+  const s = SCALES[scale](bmp.width, bmp.height);
   const c = document.createElement("canvas");
   c.width = Math.round(bmp.width * s);
   c.height = Math.round(bmp.height * s);
@@ -137,7 +143,15 @@ const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "\\s*"
 const STORE_RE = STORES.map((s) => [s, new RegExp(`(^|[^a-z0-9])${esc(s).replace("McDonalds", "mc\\s*donald'?s")}([^a-z]|$)`, "i")]);
 // winkels waarvan de naam alleen als logo op de bon staat: herkennen aan vaste tekst
 STORE_RE.push(["Vomar", /voordeel[^a-z]{0,12}markt|filiaal:?\s*van\s*d|606824/i], ["Action", /betaalmethode|betaalwijze\s*\(n\)/i],
-  ["Parkeren VUmc", /arke+rb.{0,4}ij?f\s*vu|vu-?vumc/i]);
+  ["Parkeren VUmc", /[rl]kee?rb\w{0,7}\s*(vu|w)|vu-?vumc/i],
+  ["Chun", /chun\s*caf/i], ["de Bijenkorf", /bijen\s*korf/i], ["Fieten Olie", /fieten/i], ["Bapsang", /bapsang/i]);
+// de winkel die het hoogst op de bon staat; een keten-naam verderop is meestal een artikel of OCR-ruis
+// ("Chun Café de Bijenkorf" = Chun, "2,50 lidl" op een Vomar-bon telt niet)
+const findStore = (text) => {
+  let best = null;
+  for (const [name, re] of STORE_RE) { const i = text.search(re); if (i >= 0 && (!best || i < best[1])) best = [name, i]; }
+  return best?.[0];
+};
 
 // ---------- datum ----------
 // Volgorde van dag en maand op de bon: "mdy" (maand.dag.jaar) of "dmy" (dag-maand-jaar).
@@ -180,7 +194,9 @@ export function findDate(text, order = dateOrder()) {
     }
     return best?.v || null;
   };
-  let best = null;
+  // Elke gevonden datum stemt; staat dezelfde datum vaker op de bon (kop én pinbetaling) of in meerdere
+  // leesrondes, dan wint hij van een eenmalig verkeerd gelezen cijfer (18/08 als 18/06).
+  const votes = new Map();
   for (const line of t.split("\n")) {
     for (const [re, fn] of pats) for (const m of line.matchAll(re)) {
       let v = fn(m), fixed = false;
@@ -189,10 +205,11 @@ export function findDate(text, order = dateOrder()) {
       // voorkeur: regel met "datum"/"date" of een tijd erbij
       const score = (/dat(um|e)|tijd|time/i.test(line) ? 2 : 0) + (/\d{1,2}[:.]\d{2}(?![.,]?\d)/.test(line.replace(m[0], "")) ? 1 : 0) - (fixed ? 0.5 : 0);
       const sc = score - (v < "2000" ? 1 : 0); // oude jaartallen mogen, maar een recente datum gaat voor
-      if (!best || sc > best.score) best = { v, score: sc };
+      const o = votes.get(v) || { sum: 0, top: -9 };
+      votes.set(v, { sum: o.sum + sc + 2, top: Math.max(o.top, sc) });
     }
   }
-  return best?.v || "";
+  return [...votes].sort((a, b) => b[1].sum - a[1].sum || b[1].top - a[1].top)[0]?.[0] || "";
 }
 const normalizeDate = (s) => (typeof s === "string" ? findDate(s) : "");
 
@@ -200,11 +217,12 @@ export function parseReceiptText(text, logo = "") {
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
   // winkel: bekende keten, anders de eerste regel met echte letters die geen adres/telefoon (cijfers)
   // of soort bon is; van een website blijft de naam over (www.bapsang.nl -> bapsang)
-  let winkel = STORE_RE.find(([, re]) => re.test(text))?.[0];
+  let winkel = findStore(text);
   if (!winkel && /\bAH\b/.test(text)) winkel = "Albert Heijn";
   if (!winkel) winkel = logo;
   if (!winkel) winkel = (lines.find((l) => /[a-z]{3,}/i.test(l) && !/\d|^\W*k?[wu]i?ta?nt|kassabon|klantenbon/i.test(l)) || "")
-    .replace(/^.*www\.|\.[a-z]{2,3}\W*$/gi, "").replace(/[^\p{L}\p{N}&' -]/gu, "").trim().slice(0, 30);
+    .replace(/^.*www\.|\.[a-z]{2,3}\W*$/gi, "").replace(/[^\p{L}\p{N}&' -]/gu, "").trim()
+    .replace(/^\p{Ll}{1,2}\s+(?=\p{Lu})|(\s+\S)+$/gu, "").slice(0, 30); // OCR-ruis: "xk Noodle Works", "Bijenkorf É"
   const datum = findDate(text);
   // bedrag: laatste bedrag op de regel. 1.234,56 mag; één losse cijfer na de centen aan het eind van
   // de regel is een verkeerd gelezen €-teken ("7,608" = 7,60€).
@@ -229,7 +247,7 @@ export function parseReceiptText(text, logo = "") {
     // kop "TOTAAL INCL.BTW  TOTAAL BEDRAG  BTW-TOTAAL": het eerste bedrag eronder is het totaal
     if (/tota.*(incl|bedrag)/i.test(l) && v === null) return vote(amount(lines[i + 1] || "", true), 3);
     if (/btw|incl|excl|\bnet|voordeel|korting|\d\s*x\s/i.test(l)) return;
-    if (/te\s*betalen|tota|otaa|summe/i.test(l)) return v === null && /:\s*$/.test(l) ? vote(amount(lines[i + 1] || ""), 3) : vote(v, 3);
+    if (/te\s*betalen|tota|otaa|summe|amount\s*due/i.test(l)) return v === null && /:\s*$/.test(l) ? vote(amount(lines[i + 1] || ""), 3) : vote(v, 3);
     if (/visa|debit|maestro|master|v\s*pay|\bpin\b|contant|cash|betaal|gegeven/i.test(l)) return vote(v, 3);
     if (/[:;]\s*-?[\d.,]+\s*eu\w?\W*$/i.test(l)) return vote(v, 3); // "Totaal: 21,77 EUR" met verminkt woord
     if (/eur\s*$|€/i.test(l)) vote(v, 1);
@@ -290,9 +308,14 @@ async function readLocal(file) {
   const t = await getTess(), img = await enhance(file), out = { text: true, blocks: true };
   const main = (await t.recognize(img, {}, out)).data;
   const inv = (await t.recognize(logoLetters(img), {}, out)).data;
-  const text = main.text + "\n" + inv.text;
-  const r = parseReceiptText(main.text, STORE_RE.some(([, re]) => re.test(text)) ? "" : logoName(inv));
-  if (!STORE_RE.some(([, re]) => re.test(main.text))) { const k = STORE_RE.find(([, re]) => re.test(inv.text)); if (k) r.winkel = k[0]; }
+  // twee extra leesrondes op andere schalen; bedragen en datums stemmen over alle drie
+  await t.setParameters({ tessedit_pageseg_mode: "6" }); // één tekstblok: past bij bonnen
+  const wide = (await t.recognize(await enhance(file, "wide"))).data.text;
+  await t.setParameters({ tessedit_pageseg_mode: "3" });
+  const nat = (await t.recognize(await enhance(file, "nat"))).data.text;
+  const all = [main.text, wide, nat].join("\n");
+  const r = parseReceiptText(all, findStore(all + "\n" + inv.text) ? "" : logoName(inv));
+  if (!findStore(all) && findStore(inv.text)) r.winkel = findStore(inv.text);
   return { ...r, ocr: main.text + (inv.text.trim() ? "\n--- logo ---\n" + inv.text : "") };
 }
 

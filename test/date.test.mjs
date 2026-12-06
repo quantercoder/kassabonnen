@@ -21,6 +21,8 @@ const cases = [
   ["1/3/1905      17:58:55     4000037", "dmy", "19050301"], // demobon Exact
   ["artikel 12/03/1985\nkassa 05-06-2024", "dmy", "20240605"], // recente datum gaat voor
   ["Datum: 07/04/2024\nbetaald 03/02/2024", "mdy", "20240704"], // regel met 'datum' wint
+  // drie leesrondes: één leest 18/08 als 18/06, de andere twee goed
+  ["82190 Demi - 18/06/2026 12:29\n82190 Demi - 18/08/2026 12:29\nDatum: 18/08/2026 12:30", "dmy", "20260818"],
 ];
 let fail = 0;
 for (const [t, o, want] of cases) { const got = findDate(t, o); if (got !== want) { fail++; console.log("FOUT", JSON.stringify(t), o, "kreeg", got, "verwacht", want); } }
