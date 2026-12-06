@@ -17,6 +17,12 @@ const cases = [
   ["Filiaal: Van Danplgin 9\nSubtotaa) 24,17\nTotaal HBI\nVisa Deit 2,71\nTOTAAL JC .IU IUIKAL BLORAG BTW-TOTAAL\noiaal: 21,77 EUR", { totaal: 21.77 }],
   ["‚OO\n|\nProostwetering 80 L\n3543 AJ Utrecht\nwww.bapsangbbq.nl\nTotaal 137,85", { winkel: "bapsangbbq", totaal: 137.85 }],
   ["Subtotaal 73,49\n{Totaal 34\n| Visa Debit 3,49\n{TOTAAL INCL.BTU _ TOTAAL BEDRAG BTW-TOTAAL\n| -3,49 -3,20 -0,29\nTERUGBETALING\n| Totaal: 3,49 EUR\nTelefoon: 0299-606824", { winkel: "Vomar", totaal: -3.49 }],
+  // OCR-cijferfouten (3/9, 8/0, 7/1): de rekensom netto + btw of subtotaal - voordeel beslist
+  ["vouw voordeel 46\nTotaal 20,64\nVisa Debit 20:54\nTOTAAL INCL .BTY TOTAAL BEDRAG BIW-TOTAAL\n20,54 18,84 1,70", { totaal: 20.54 }],
+  ["Subtotaal 10,78\n| Jouw voordeel LM\nVisa Debit EN\n| TOTAAL INCL.BTW TOTAAL BEDRAG BTU-TOTAAL\n9,30 7,61 0,69\nTotaal: 8,30 EUR", { totaal: 8.3 }],
+  ["Subtotaal 14,03\n| Jouw voordeel 4,28\n5Totaal 4,5\nVisa Debit 4,15\nTotaal: 4.75 EUA\n9,75 8,94 0,81", { totaal: 9.75 }],
+  ["N| Subtotaal 14,68\n| au voordeel LN\n> Totaal 1,8\n| Vise Debit 11,8\nò TOTAAL TNCL.BTU TOTAAL BEDRAG BTH-TOTAAL\n4 11,98 10,99 0,99", { totaal: 11.98 }],
+  ["| Subtotaal 56,20\n> Ju orde 27\n| Visa Debit 43,93\n| TOTAAL ACL. TU TOTAAL BEDRAG BTU-TOTAAL\n| 43,93 40,04 3,69\nTotaal: 49,93 EUR", { totaal: 43.93 }],
   // Action (logo niet gelezen; "P400Plus" is geen Plus), parkeerkwitantie ("Total net" is zonder btw)
   ["1006 Purmerend\nVan Damplein 8\nTOTAAL [1] 1,33\nBETAALMETHODE |\nPIN 1,33\nP400Plus-806432187\nTotaal € 1.53", { winkel: "Action", totaal: 1.33 }],
   ["Witantie\narkeerbedrijf VU-VUmc bv\nDatum 20-08-2026 15:40\nBedrag 7,00 EUR\nGegeven 7,00 EUR\nTotaal:\n7,00 EUR\nTotal net 5,19 EUR", { winkel: "Parkeren VUmc", totaal: 7, datum: "20260820" }],

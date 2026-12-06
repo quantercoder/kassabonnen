@@ -208,26 +208,36 @@ export function parseReceiptText(text, logo = "") {
   const datum = findDate(text);
   // bedrag: laatste bedrag op de regel. 1.234,56 mag; één losse cijfer na de centen aan het eind van
   // de regel is een verkeerd gelezen €-teken ("7,608" = 7,60€).
-  const amount = (l, first = false) => {
-    const m = [...l.matchAll(/(-)?\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})[.,](\d{2})(?:\d(?=\s*$))?(?!\d)/g)].at(first ? 0 : -1);
-    return m ? Number(`${m[1] || ""}${m[2].replace(/\./g, "")}.${m[3]}`) : null;
-  };
+  const amounts = (l) => [...l.matchAll(/(-)?\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})[.,](\d{2})(?:\d(?=\s*$))?(?!\d)/g)]
+    .map((m) => Number(`${m[1] || ""}${m[2].replace(/\./g, "")}.${m[3]}`));
+  const amount = (l, first = false) => amounts(l).at(first ? 0 : -1) ?? null;
   // totaal: stemmen. Elke regel die naar het eindbedrag wijst geeft zijn bedrag punten; het bedrag met
   // de meeste punten wint. Subtotaal, BTW-regels en "Totaal net" zijn geen eindbedrag. OCR verminkt vaak
   // één van de regels (op Vomar-bonnen meestal de grote "Totaal"), de andere wijzen dan toch hetzelfde aan.
   const votes = new Map();
   const vote = (v, w) => v && votes.set(v, (votes.get(v) || 0) + w);
+  const subs = [], deals = [], sums = new Set();
+  const cents = (x) => Math.round(x * 100);
   lines.forEach((l, i) => {
+    // twee bedragen naast elkaar die samen een kandidaat vormen: netto + btw op de btw-regels
+    const a = amounts(l);
+    for (let k = 0; k + 1 < a.length; k++) sums.add(cents(a[k] + a[k + 1]));
+    if (/vo+rde+l?\W*\d|vo+rde+l?\W*$/i.test(l) && !/zak/i.test(l)) deals.push(amount(l)); // "Jouw voordeel 4,75"
+    if (/visa|debit|maestro/i.test(l)) l = l.replace(/(\d):(\d\d)\s*$/, "$1,$2"); // "Visa Debit 20:54"
     const v = amount(l);
-    if (/sub\s*tota/i.test(l)) return vote(v, 1);
+    if (/sub\s*tota/i.test(l)) { subs.push(v); return vote(v, 1); }
     // kop "TOTAAL INCL.BTW  TOTAAL BEDRAG  BTW-TOTAAL": het eerste bedrag eronder is het totaal
-    if (/tota.*incl/i.test(l) && v === null) return vote(amount(lines[i + 1] || "", true), 3);
+    if (/tota.*(incl|bedrag)/i.test(l) && v === null) return vote(amount(lines[i + 1] || "", true), 3);
     if (/btw|incl|excl|\bnet|voordeel|korting|\d\s*x\s/i.test(l)) return;
     if (/te\s*betalen|tota|otaa|summe/i.test(l)) return v === null && /:\s*$/.test(l) ? vote(amount(lines[i + 1] || ""), 3) : vote(v, 3);
     if (/visa|debit|maestro|master|v\s*pay|\bpin\b|contant|cash|betaal|gegeven/i.test(l)) return vote(v, 3);
-    if (/:\s*-?[\d.,]+\s*eur\W*$/i.test(l)) return vote(v, 3); // "Totaal: 21,77 EUR" met verminkt woord
+    if (/[:;]\s*-?[\d.,]+\s*eu\w?\W*$/i.test(l)) return vote(v, 3); // "Totaal: 21,77 EUR" met verminkt woord
     if (/eur\s*$|€/i.test(l)) vote(v, 1);
   });
+  // rekencontrole: OCR haalt op bonprinters vaak cijfers door elkaar (3/9, 8/0, 7/1). Een kandidaat die
+  // ook uit een som volgt (netto + btw, subtotaal - voordeel) is vrijwel zeker goed gelezen.
+  for (const s of subs) for (const d of deals) if (s !== null && d !== null) { const t = cents(s - Math.abs(d)) / 100; sums.add(cents(t)); vote(t, 2); }
+  for (const [v, w] of votes) if (sums.has(cents(v))) votes.set(v, w + 4);
   let totaal = votes.size ? [...votes].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0][0] : null;
   if (totaal === null) {
     const all = lines.map(amount).filter((v) => v !== null);
