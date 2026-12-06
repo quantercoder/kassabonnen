@@ -202,7 +202,12 @@ export function parseReceiptText(text, logo = "") {
   if (!winkel) winkel = (lines.find((l) => /[a-z]{3,}/i.test(l)) || "").replace(/[^\p{L}\p{N}&' -]/gu, "").trim().slice(0, 30);
   const datum = findDate(text);
   // totaal: regel met een totaal-woord, anders het grootste bedrag
-  const amount = (l) => { const m = l.match(/(-?)\s*(\d{1,5})[.,](\d{2})(?!\d)/g); if (!m) return null; const v = m.at(-1).replace(/\s/g, "").replace(",", "."); return Number(v); };
+  // bedrag: laatste bedrag op de regel. 1.234,56 mag; één losse cijfer na de centen aan het eind van
+  // de regel is een verkeerd gelezen €-teken ("7,608" = 7,60€).
+  const amount = (l) => {
+    const m = [...l.matchAll(/(-)?\s*(\d{1,3}(?:\.\d{3})+|\d{1,5})[.,](\d{2})(?:\d(?=\s*$))?(?!\d)/g)].at(-1);
+    return m ? Number(`${m[1] || ""}${m[2].replace(/\./g, "")}.${m[3]}`) : null;
+  };
   let totaal = null;
   for (const kw of [/te\s*betalen|totaal|total|summe/i, /betaald|pin|bedrag|contant/i]) {
     const l = lines.find((x) => kw.test(x) && amount(x) !== null);
@@ -240,18 +245,17 @@ function logoLetters(src, frac = 0.4) {
 }
 
 const SKIP = /kassa|bon\b|welkom|bedankt|danken|btw|vat|datum|date|tel\b|www|http|@|filiaal|adres|klant/i;
-// Winkelnaam uit de opmaak: de grootste, betrouwbaar gelezen tekst in het bovenste deel van de bon.
-function logoName(results) {
+// Winkelnaam uit een logo (lichte letters in een donker vlak). Alleen bij een zeker resultaat:
+// anders blijft de oude, betrouwbare regel gelden (eerste regel van de bon).
+function logoName(data) {
   let best = null;
-  for (const { data, top, H } of results)
-    for (const b of data.blocks || []) for (const p of b.paragraphs) for (const l of p.lines) {
-      const text = l.text.replace(/[^\p{L}\p{N}&' -]/gu, " ").replace(/\s+/g, " ").trim();
-      const letters = (text.match(/\p{L}/gu) || []).length, digits = (text.match(/\d/g) || []).length;
-      if (l.confidence < 55 || letters < 3 || digits > letters / 3 || SKIP.test(text)) continue;
-      if (!top && l.bbox.y0 > H * 0.4) continue;
-      const h = Math.max(...l.words.map((w) => w.bbox.y1 - w.bbox.y0));
-      if (!best || h > best.h) best = { h, text };
-    }
+  for (const b of data.blocks || []) for (const p of b.paragraphs) for (const l of p.lines) {
+    const text = l.text.replace(/[^\p{L}\p{N}&' -]/gu, " ").replace(/\s+/g, " ").trim();
+    const letters = (text.match(/\p{L}/gu) || []).length, digits = (text.match(/\d/g) || []).length;
+    if (l.confidence < 80 || letters < 3 || digits > letters / 3 || SKIP.test(text)) continue;
+    const h = Math.max(...l.words.map((w) => w.bbox.y1 - w.bbox.y0));
+    if (!best || h > best.h) best = { h, text };
+  }
   return best ? best.text.slice(0, 30) : "";
 }
 
@@ -260,7 +264,7 @@ async function readLocal(file) {
   const main = (await t.recognize(img, {}, out)).data;
   const inv = (await t.recognize(logoLetters(img), {}, out)).data;
   const text = main.text + "\n" + inv.text;
-  const r = parseReceiptText(main.text, STORE_RE.some(([, re]) => re.test(text)) ? "" : logoName([{ data: main, top: false, H: img.height }, { data: inv, top: true }]));
+  const r = parseReceiptText(main.text, STORE_RE.some(([, re]) => re.test(text)) ? "" : logoName(inv));
   if (!STORE_RE.some(([, re]) => re.test(main.text))) { const k = STORE_RE.find(([, re]) => re.test(inv.text)); if (k) r.winkel = k[0]; }
   return { ...r, ocr: main.text + (inv.text.trim() ? "\n--- logo ---\n" + inv.text : "") };
 }

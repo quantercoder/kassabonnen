@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node test/date.test.mjs",
+    "test": "node test/date.test.mjs && node test/receipt.test.mjs",
     "build": "node build.mjs"
   },
   "keywords": [],
